@@ -14,10 +14,12 @@ except ImportError:
 import requests as req
 from flask import Flask, request, jsonify, abort
 from nacl.signing import VerifyKey
-from nacl.exceptions import BadSignatureError
 
-from lib.scraper import scrape_discord_user, scrape_telegram_user
-from lib.embeds  import discord_embed, telegram_embed
+from lib.scraper import (
+    scrape_discord_user, scrape_telegram_user,
+    scrape_hudson_rock, scrape_leakcheck, get_avatar_history
+)
+from lib.embeds import discord_embed, telegram_embed, osint_embed, history_embed
 
 app = Flask(__name__)
 
@@ -27,8 +29,6 @@ TELEGRAM_TOKEN     = os.environ.get("TELEGRAM_TOKEN", "")
 TELEGRAM_SECRET    = os.environ.get("TELEGRAM_SECRET", "")
 
 TG_MAX_MSG = 4096
-
-# ─── Discord helpers ──────────────────────────────────────────────────────────
 
 def verify_signature(pub_key: str, signature: str, timestamp: str, body: bytes) -> bool:
     try:
@@ -47,7 +47,23 @@ def _parse_id(options: dict) -> tuple:
     except ValueError:
         return None, "❌ ID inválido — tiene que ser numérico."
 
-# ─── Telegram helpers ─────────────────────────────────────────────────────────
+def _run_discord_full(uid: int) -> list:
+    dc_data = scrape_discord_user(uid)
+    if "error" in dc_data:
+        return [discord_embed(dc_data)]
+    username = dc_data.get("username", "")
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        hr_fut   = pool.submit(scrape_hudson_rock, username)
+        lc_fut   = pool.submit(scrape_leakcheck, username)
+        hist_fut = pool.submit(get_avatar_history, uid)
+        hr_data   = hr_fut.result(timeout=10)
+        lc_data   = lc_fut.result(timeout=10)
+        hist_data = hist_fut.result(timeout=10)
+    return [
+        discord_embed(dc_data),
+        osint_embed(username, hr_data, lc_data),
+        history_embed(dc_data, hist_data),
+    ]
 
 def _send(chat_id: int, text: str):
     if len(text) > TG_MAX_MSG:
@@ -67,35 +83,31 @@ def _fmt_dc(d: dict) -> str:
     flags = ", ".join(d["flags"]) or "None"
     disc  = d.get("discriminator", "0")
     tag   = f"{d['username']}#{disc}" if disc and disc != "0" else d.get("username")
-    lines = [
+    return "\n".join(filter(None, [
         f"🔵 *Discord — {tag}*",
         f"ID: `{d['id']}`",
         f"Global Name: {d.get('global_name') or '—'}",
         f"Bot: {d['bot']}",
+        f"Nitro: {d.get('nitro', '—')}",
         f"Created: {d['created_at']}",
         f"Flags: {flags}",
         f"Avatar: {d['avatar_url']}",
-    ]
-    if d.get("banner_url"):
-        lines.append(f"Banner: {d['banner_url']}")
-    return "\n".join(lines)
+        f"Banner: {d['banner_url']}" if d.get("banner_url") else None,
+    ]))
 
 def _fmt_tg(d: dict) -> str:
     if "error" in d:
         return f"❌ *Telegram Error:* `{d['error']}`"
     name  = " ".join(x for x in [d.get("first_name"), d.get("last_name")] if x) or "—"
     uname = f"@{d['username']}" if d.get("username") else "No username"
-    lines = [
+    return "\n".join([
         f"✈️ *Telegram — {name}*",
         f"ID: `{d['id']}`",
         f"Username: {uname}",
         f"Type: {d.get('type') or '—'}",
         f"Is Bot: {d.get('is_bot', False)}",
         f"Bio: {d.get('bio') or '—'}",
-    ]
-    if d.get("photo_url"):
-        lines.append(f"Photo: {d['photo_url']}")
-    return "\n".join(lines)
+    ])
 
 # ─── Discord route ────────────────────────────────────────────────────────────
 
@@ -126,26 +138,23 @@ def discord_interactions():
         embeds = []
         try:
             if cmd_name == "discord":
-                embeds = [discord_embed(scrape_discord_user(uid))]
+                embeds = _run_discord_full(uid)
+
             elif cmd_name == "telegram":
                 embeds = [telegram_embed(scrape_telegram_user(uid))]
+
             elif cmd_name == "scan":
                 with ThreadPoolExecutor(max_workers=2) as pool:
-                    dc_fut = pool.submit(scrape_discord_user, uid)
+                    dc_fut = pool.submit(_run_discord_full, uid)
                     tg_fut = pool.submit(scrape_telegram_user, uid)
-                    try:
-                        dc_data = dc_fut.result(timeout=12)
-                    except Exception as e:
-                        dc_data = {"error": str(e)}
-                    try:
-                        tg_data = tg_fut.result(timeout=12)
-                    except Exception as e:
-                        tg_data = {"error": str(e)}
-                embeds = [discord_embed(dc_data), telegram_embed(tg_data)]
+                    dc_embeds = dc_fut.result(timeout=20)
+                    tg_data   = tg_fut.result(timeout=10)
+                embeds = dc_embeds + [telegram_embed(tg_data)]
+
         except Exception as e:
             embeds = [{"title": "❌ Error interno", "description": f"`{e}`", "color": 0xFF4444}]
 
-        return jsonify({"type": 4, "data": {"embeds": embeds}})
+        return jsonify({"type": 4, "data": {"embeds": embeds[:10]}})
 
     return jsonify({"type": 1})
 
@@ -181,21 +190,16 @@ def telegram_webhook():
 
     try:
         if cmd == "dc":
-            _send(chat_id, _fmt_dc(scrape_discord_user(uid)))
+            dc_data = scrape_discord_user(uid)
+            _send(chat_id, _fmt_dc(dc_data))
         elif cmd == "tg":
             _send(chat_id, _fmt_tg(scrape_telegram_user(uid)))
         elif cmd == "scan":
             with ThreadPoolExecutor(max_workers=2) as pool:
                 dc_fut = pool.submit(scrape_discord_user, uid)
                 tg_fut = pool.submit(scrape_telegram_user, uid)
-                try:
-                    dc_data = dc_fut.result(timeout=12)
-                except Exception as e:
-                    dc_data = {"error": str(e)}
-                try:
-                    tg_data = tg_fut.result(timeout=12)
-                except Exception as e:
-                    tg_data = {"error": str(e)}
+                dc_data = dc_fut.result(timeout=12)
+                tg_data = tg_fut.result(timeout=12)
             _send(chat_id, _fmt_dc(dc_data) + "\n\n" + _fmt_tg(tg_data))
     except Exception:
         pass
