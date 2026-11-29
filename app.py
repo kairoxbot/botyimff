@@ -1,5 +1,5 @@
 # lang: Python 3.11+, file: app.py
-# target: Back4App Containers — Flask + Gunicorn, persistent server
+# target: Vercel — Flask serverless, sync response
 # routes: /api/discord_webhook + /api/telegram_webhook
 
 import os, sys
@@ -28,11 +28,6 @@ TELEGRAM_SECRET    = os.environ.get("TELEGRAM_SECRET", "")
 
 TG_MAX_MSG = 4096
 
-# módulo-level executor — Back4App corre un proceso persistente,
-# no hay cold starts ni límite de 15s de Vercel.
-# max_workers=10 cubre picos de /scan paralelo sin arrasar el servidor.
-_executor = ThreadPoolExecutor(max_workers=10)
-
 # ─── Discord helpers ──────────────────────────────────────────────────────────
 
 def verify_signature(pub_key: str, signature: str, timestamp: str, body: bytes) -> bool:
@@ -51,16 +46,6 @@ def _parse_id(options: dict) -> tuple:
         return int(str(raw).strip()), None
     except ValueError:
         return None, "❌ ID inválido — tiene que ser numérico."
-
-def _patch_original(app_id: str, token: str, embeds: list):
-    try:
-        req.patch(
-            f"https://discord.com/api/v10/webhooks/{app_id}/{token}/messages/@original",
-            json={"embeds": embeds},
-            timeout=8
-        )
-    except Exception:
-        pass
 
 # ─── Telegram helpers ─────────────────────────────────────────────────────────
 
@@ -134,43 +119,33 @@ def discord_interactions():
         cmd_name = cmd_data.get("name")
         options  = {opt["name"]: opt.get("value") for opt in cmd_data.get("options", [])}
 
-        app_id = data.get("application_id") or DISCORD_APP_ID
-        token  = data.get("token")
-
         uid, err = _parse_id(options)
         if err:
             return jsonify({"type": 4, "data": {"content": err, "flags": 64}})
 
-        def run_and_patch():
-            embeds = []
-            try:
-                if cmd_name == "discord":
-                    embeds = [discord_embed(scrape_discord_user(uid))]
-                elif cmd_name == "telegram":
-                    embeds = [telegram_embed(scrape_telegram_user(uid))]
-                elif cmd_name == "scan":
-                    with ThreadPoolExecutor(max_workers=2) as pool:
-                        dc_fut = pool.submit(scrape_discord_user, uid)
-                        tg_fut = pool.submit(scrape_telegram_user, uid)
-                        try:
-                            dc_data = dc_fut.result(timeout=10)
-                        except Exception as e:
-                            dc_data = {"error": f"timeout/error: {e}"}
-                        try:
-                            tg_data = tg_fut.result(timeout=10)
-                        except Exception as e:
-                            tg_data = {"error": f"timeout/error: {e}"}
-                    embeds = [discord_embed(dc_data), telegram_embed(tg_data)]
-                else:
-                    return
-            except Exception as e:
-                embeds = [{"title": "❌ Error interno", "description": f"`{e}`", "color": 0xFF4444}]
-            _patch_original(app_id, token, embeds)
+        embeds = []
+        try:
+            if cmd_name == "discord":
+                embeds = [discord_embed(scrape_discord_user(uid))]
+            elif cmd_name == "telegram":
+                embeds = [telegram_embed(scrape_telegram_user(uid))]
+            elif cmd_name == "scan":
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    dc_fut = pool.submit(scrape_discord_user, uid)
+                    tg_fut = pool.submit(scrape_telegram_user, uid)
+                    try:
+                        dc_data = dc_fut.result(timeout=12)
+                    except Exception as e:
+                        dc_data = {"error": str(e)}
+                    try:
+                        tg_data = tg_fut.result(timeout=12)
+                    except Exception as e:
+                        tg_data = {"error": str(e)}
+                embeds = [discord_embed(dc_data), telegram_embed(tg_data)]
+        except Exception as e:
+            embeds = [{"title": "❌ Error interno", "description": f"`{e}`", "color": 0xFF4444}]
 
-        # Discord exige respuesta en < 3s — tipo 5 = deferred, el scrape
-        # ocurre en background y parchea el mensaje original vía _patch_original
-        _executor.submit(run_and_patch)
-        return jsonify({"type": 5})
+        return jsonify({"type": 4, "data": {"embeds": embeds}})
 
     return jsonify({"type": 1})
 
@@ -204,35 +179,27 @@ def telegram_webhook():
         _send(chat_id, "❌ ID inválido. Uso: `/dc 123456789`")
         return jsonify({"ok": True})
 
-    # extrae los datos del request context ANTES de salir al thread —
-    # Flask no garantiza que request esté disponible fuera del hilo de la ruta
-    _cmd, _uid, _chat_id = cmd, uid, chat_id
+    try:
+        if cmd == "dc":
+            _send(chat_id, _fmt_dc(scrape_discord_user(uid)))
+        elif cmd == "tg":
+            _send(chat_id, _fmt_tg(scrape_telegram_user(uid)))
+        elif cmd == "scan":
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                dc_fut = pool.submit(scrape_discord_user, uid)
+                tg_fut = pool.submit(scrape_telegram_user, uid)
+                try:
+                    dc_data = dc_fut.result(timeout=12)
+                except Exception as e:
+                    dc_data = {"error": str(e)}
+                try:
+                    tg_data = tg_fut.result(timeout=12)
+                except Exception as e:
+                    tg_data = {"error": str(e)}
+            _send(chat_id, _fmt_dc(dc_data) + "\n\n" + _fmt_tg(tg_data))
+    except Exception:
+        pass
 
-    def handle_tg():
-        try:
-            if _cmd == "dc":
-                _send(_chat_id, _fmt_dc(scrape_discord_user(_uid)))
-            elif _cmd == "tg":
-                _send(_chat_id, _fmt_tg(scrape_telegram_user(_uid)))
-            elif _cmd == "scan":
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    dc_fut = pool.submit(scrape_discord_user, _uid)
-                    tg_fut = pool.submit(scrape_telegram_user, _uid)
-                    try:
-                        dc_data = dc_fut.result(timeout=10)
-                    except Exception as e:
-                        dc_data = {"error": str(e)}
-                    try:
-                        tg_data = tg_fut.result(timeout=10)
-                    except Exception as e:
-                        tg_data = {"error": str(e)}
-                _send(_chat_id, _fmt_dc(dc_data) + "\n\n" + _fmt_tg(tg_data))
-        except Exception:
-            pass
-
-    # Back4App Containers — proceso persistente, threading limpio.
-    # respondemos 200 de inmediato y el scrape corre en background.
-    _executor.submit(handle_tg)
     return jsonify({"ok": True})
 
 # ─── entrypoint local ─────────────────────────────────────────────────────────
