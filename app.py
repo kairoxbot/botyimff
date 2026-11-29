@@ -6,7 +6,11 @@ import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 
 from concurrent.futures import ThreadPoolExecutor
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 import requests as req
 from flask import Flask, request, jsonify, abort
 from nacl.signing import VerifyKey
@@ -14,8 +18,6 @@ from nacl.exceptions import BadSignatureError
 
 from lib.scraper import scrape_discord_user, scrape_telegram_user
 from lib.embeds  import discord_embed, telegram_embed
-
-load_dotenv()
 
 app = Flask(__name__)
 
