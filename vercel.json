@@ -1,0 +1,12 @@
+{
+  "functions": {
+    "app.py": {
+      "maxDuration": 15,
+      "includeFiles": "lib/**"
+    }
+  },
+  "rewrites": [
+    { "source": "/api/discord_webhook", "destination": "/app.py" },
+    { "source": "/api/telegram_webhook", "destination": "/app.py" }
+  ]
+}
